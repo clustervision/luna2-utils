@@ -223,6 +223,19 @@ def test_two_dumps_in_one_second_get_their_own_directories(tmp_path, monkeypatch
     assert os.path.isdir(second.directory)
 
 
+def test_a_dump_directory_that_cannot_be_made_is_one_error_line(tmp_path, capsys):
+    taken = tmp_path / "taken"
+    taken.write_text("")
+    for unusable in (taken, taken / "below"):
+        try:
+            output(unusable, dump=True)
+            raised = None
+        except BaseException as exp:  # pylint: disable=broad-except
+            raised = exp
+        assert isinstance(raised, SystemExit), repr(raised)
+        assert f"cannot write to {unusable}" in capsys.readouterr().err
+
+
 def test_failed_status_is_remembered(tmp_path, capsys):
     out = output(tmp_path)
     out.section("x", "", 200)

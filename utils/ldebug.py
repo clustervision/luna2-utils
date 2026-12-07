@@ -349,8 +349,8 @@ class Output():
                     return directory
                 except FileExistsError:
                     continue
-        except PermissionError:
-            error_exit(f'cannot write to {base}; pick another directory with -d')
+        except OSError as exp:
+            error_exit(f'cannot write to {base}: {exp.strerror}; pick another directory with -d')
         error_exit(f'too many dumps of this second under {os.path.dirname(stamp)}')
 
     def section(self, title, body, status=None, note=None, filename=None, display=None):
