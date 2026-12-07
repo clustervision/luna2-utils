@@ -40,6 +40,9 @@ class FakeRest:
         response = self.get(route, auth)
         return response.json() if response.status_code == 200 else None
 
+    def call(self, method, route, payload=None, auth=True):
+        return self.get(route.lstrip('/'), auth)
+
     def request_log(self):
         return ""
 
@@ -223,6 +226,19 @@ def test_two_dumps_in_one_second_get_their_own_directories(tmp_path, monkeypatch
     assert os.path.isdir(second.directory)
 
 
+def test_a_dump_directory_that_cannot_be_made_is_one_error_line(tmp_path, capsys):
+    taken = tmp_path / "taken"
+    taken.write_text("")
+    for unusable in (taken, taken / "below"):
+        try:
+            output(unusable, dump=True)
+            raised = None
+        except BaseException as exp:  # pylint: disable=broad-except
+            raised = exp
+        assert isinstance(raised, SystemExit), repr(raised)
+        assert f"cannot write to {unusable}" in capsys.readouterr().err
+
+
 def test_failed_status_is_remembered(tmp_path, capsys):
     out = output(tmp_path)
     out.section("x", "", 200)
@@ -296,6 +312,23 @@ def test_fetch_stage_decodes_each_named_item(tmp_path, capsys):
     assert (Path(out.directory) / "50-scripts" / "s1" / "partscript").read_text() == "echo part\n"
 
 
+def test_the_api_area_masks_secret_contents_unless_asked(tmp_path, capsys):
+    secrets = {"config": {"secrets": {"node": {"node001": [{"name": "k", "content": "hunter2", "path": "/p"}]}}}}
+    rest = FakeRest({"config/secrets/node/node001": (200, json.dumps(secrets)),
+                     "config/osimage/compute": (200, json.dumps({"content": "plain", "password": "pw"}))})
+
+    def run(route, show_secrets):
+        ldebug.cmd_api(argparse.Namespace(method="GET", route=route, json=None, no_auth=False, raw=False,
+                                          show_secrets=show_secrets, dump=False), rest)
+        return capsys.readouterr().out
+
+    printed = run("/config/secrets/node/node001", False)
+    assert "hunter2" not in printed and "***len=7" in printed
+    assert "hunter2" in run("/config/secrets/node/node001", True)
+    elsewhere = run("/config/osimage/compute", False)
+    assert "plain" in elsewhere and "pw" not in elsewhere.replace("password", "")
+
+
 def test_leaves_walk_dicts_and_lists():
     data = {"profile": {"p": {"files": [{"path": "/a", "content": "x"}]}}}
     assert ldebug.leaves(data) == [(("profile", "p", "files", "0", "path"), "/a"),
@@ -359,6 +392,31 @@ def test_global_options_work_before_and_after_the_area():
     assert not plain.dump and plain.dump_dir == ldebug.DUMP_DIR and not plain.verbose
     api = parse(["api", "GET", "/boot", "--no-auth", "--raw"])
     assert api.raw and api.no_auth and not api.dump
+
+
+@pytest.mark.parametrize("body, kept", [
+    ('{"config": {"bmcsetup": {"x": {"password": "s3cret", "userid": 2}}}}', '"userid": 2'),
+    ('{"password": "s3cret"', "***"),
+    ("@/root/body.json", "@/root/body.json"),
+])
+def test_the_command_is_logged_without_the_secrets_of_its_body(monkeypatch, body, kept):
+    lines = []
+
+    class Kept:
+        @staticmethod
+        def info(message):
+            lines.append(message)
+
+    monkeypatch.setattr(ldebug, "_init_logger", lambda verbose: Kept)
+    monkeypatch.setattr(ldebug, "Rest", lambda: None)
+    monkeypatch.setattr(ldebug, "cmd_api", lambda args, rest: None)
+    for argv in (["ldebug", "api", "POST", "/config/bmcsetup/x", "-j", body],
+                 ["ldebug", "api", "POST", "/config/bmcsetup/x", f"--json={body}"]):
+        del lines[:]
+        monkeypatch.setattr(ldebug.sys, "argv", argv)
+        ldebug._main()
+        assert len(lines) == 1 and "s3cret" not in lines[0], lines
+        assert "POST /config/bmcsetup/x" in lines[0] and kept in lines[0], lines
 
 
 def test_parser_builds_without_a_daemon():
