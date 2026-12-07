@@ -349,8 +349,8 @@ class Output():
                     return directory
                 except FileExistsError:
                     continue
-        except PermissionError:
-            error_exit(f'cannot write to {base}; pick another directory with -d')
+        except OSError as exp:
+            error_exit(f'cannot write to {base}: {exp.strerror}; pick another directory with -d')
         error_exit(f'too many dumps of this second under {os.path.dirname(stamp)}')
 
     def section(self, title, body, status=None, note=None, filename=None, display=None):
@@ -684,7 +684,9 @@ def cmd_api(args, rest):
             error_exit(f'-j is not valid JSON: {exp}')
     out = Output(args)
     response = rest.call(args.method, args.route, payload=payload, auth=not args.no_auth)
-    out.section(f'{args.method} /{args.route.lstrip("/")}', api_body(response, args.show_secrets),
+    # A secret's value is its content; elsewhere in the API content is an ordinary field.
+    keys = ('content', 'password') if args.route.lstrip('/').startswith('config/secrets') else ('password',)
+    out.section(f'{args.method} /{args.route.lstrip("/")}', api_body(response, args.show_secrets, keys),
                 response.status_code, filename=re.sub(r'[^A-Za-z0-9._-]+', '_', args.route.strip('/')) + '.out')
     out.section('Requests', rest.request_log(), filename='requests.log')
     if out.directory:
@@ -752,6 +754,17 @@ def _init_logger(verbose):
     return fallback
 
 
+def logged_command(argv, body):
+    """The command line as the log keeps it: a -j body may carry a password, and the log is readable by all."""
+    if not body or body.startswith('@'):
+        return ' '.join(argv)
+    try:
+        shown = json.dumps(mask_json(json.loads(body), keys=('content', 'password')))
+    except json.JSONDecodeError:
+        shown = '***'
+    return ' '.join(argv).replace(body, shown)
+
+
 def main():
     """Entry point; Ctrl-C ends the run with a message instead of a traceback."""
     return exit_on_interrupt(_main)
@@ -766,7 +779,7 @@ def _main():
     if args.no_color:
         USE_COLOR = False
     logger = _init_logger(args.verbose)
-    logger.info(f"User {getpass.getuser()} ran => {' '.join(sys.argv)}")
+    logger.info(f"User {getpass.getuser()} ran => {logged_command(sys.argv, getattr(args, 'json', None))}")
     if not args.area:
         parser.print_help()
         sys.exit(0)
