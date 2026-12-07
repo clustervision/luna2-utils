@@ -684,7 +684,9 @@ def cmd_api(args, rest):
             error_exit(f'-j is not valid JSON: {exp}')
     out = Output(args)
     response = rest.call(args.method, args.route, payload=payload, auth=not args.no_auth)
-    out.section(f'{args.method} /{args.route.lstrip("/")}', api_body(response, args.show_secrets),
+    # A secret's value is its content; elsewhere in the API content is an ordinary field.
+    keys = ('content', 'password') if args.route.lstrip('/').startswith('config/secrets') else ('password',)
+    out.section(f'{args.method} /{args.route.lstrip("/")}', api_body(response, args.show_secrets, keys),
                 response.status_code, filename=re.sub(r'[^A-Za-z0-9._-]+', '_', args.route.strip('/')) + '.out')
     out.section('Requests', rest.request_log(), filename='requests.log')
     if out.directory:
