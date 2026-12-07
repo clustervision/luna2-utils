@@ -40,6 +40,9 @@ class FakeRest:
         response = self.get(route, auth)
         return response.json() if response.status_code == 200 else None
 
+    def call(self, method, route, payload=None, auth=True):
+        return self.get(route.lstrip('/'), auth)
+
     def request_log(self):
         return ""
 
@@ -307,6 +310,23 @@ def test_fetch_stage_decodes_each_named_item(tmp_path, capsys):
     printed = capsys.readouterr().out
     assert "Scripts s1 partscript" in printed and "  echo part\n" in printed
     assert (Path(out.directory) / "50-scripts" / "s1" / "partscript").read_text() == "echo part\n"
+
+
+def test_the_api_area_masks_secret_contents_unless_asked(tmp_path, capsys):
+    secrets = {"config": {"secrets": {"node": {"node001": [{"name": "k", "content": "hunter2", "path": "/p"}]}}}}
+    rest = FakeRest({"config/secrets/node/node001": (200, json.dumps(secrets)),
+                     "config/osimage/compute": (200, json.dumps({"content": "plain", "password": "pw"}))})
+
+    def run(route, show_secrets):
+        ldebug.cmd_api(argparse.Namespace(method="GET", route=route, json=None, no_auth=False, raw=False,
+                                          show_secrets=show_secrets, dump=False), rest)
+        return capsys.readouterr().out
+
+    printed = run("/config/secrets/node/node001", False)
+    assert "hunter2" not in printed and "***len=7" in printed
+    assert "hunter2" in run("/config/secrets/node/node001", True)
+    elsewhere = run("/config/osimage/compute", False)
+    assert "plain" in elsewhere and "pw" not in elsewhere.replace("password", "")
 
 
 def test_leaves_walk_dicts_and_lists():
