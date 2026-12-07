@@ -754,6 +754,17 @@ def _init_logger(verbose):
     return fallback
 
 
+def logged_command(argv, body):
+    """The command line as the log keeps it: a -j body may carry a password, and the log is readable by all."""
+    if not body or body.startswith('@'):
+        return ' '.join(argv)
+    try:
+        shown = json.dumps(mask_json(json.loads(body), keys=('content', 'password')))
+    except json.JSONDecodeError:
+        shown = '***'
+    return ' '.join(argv).replace(body, shown)
+
+
 def main():
     """Entry point; Ctrl-C ends the run with a message instead of a traceback."""
     return exit_on_interrupt(_main)
@@ -768,7 +779,7 @@ def _main():
     if args.no_color:
         USE_COLOR = False
     logger = _init_logger(args.verbose)
-    logger.info(f"User {getpass.getuser()} ran => {' '.join(sys.argv)}")
+    logger.info(f"User {getpass.getuser()} ran => {logged_command(sys.argv, getattr(args, 'json', None))}")
     if not args.area:
         parser.print_help()
         sys.exit(0)

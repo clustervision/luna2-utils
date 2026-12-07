@@ -394,6 +394,31 @@ def test_global_options_work_before_and_after_the_area():
     assert api.raw and api.no_auth and not api.dump
 
 
+@pytest.mark.parametrize("body, kept", [
+    ('{"config": {"bmcsetup": {"x": {"password": "s3cret", "userid": 2}}}}', '"userid": 2'),
+    ('{"password": "s3cret"', "***"),
+    ("@/root/body.json", "@/root/body.json"),
+])
+def test_the_command_is_logged_without_the_secrets_of_its_body(monkeypatch, body, kept):
+    lines = []
+
+    class Kept:
+        @staticmethod
+        def info(message):
+            lines.append(message)
+
+    monkeypatch.setattr(ldebug, "_init_logger", lambda verbose: Kept)
+    monkeypatch.setattr(ldebug, "Rest", lambda: None)
+    monkeypatch.setattr(ldebug, "cmd_api", lambda args, rest: None)
+    for argv in (["ldebug", "api", "POST", "/config/bmcsetup/x", "-j", body],
+                 ["ldebug", "api", "POST", "/config/bmcsetup/x", f"--json={body}"]):
+        del lines[:]
+        monkeypatch.setattr(ldebug.sys, "argv", argv)
+        ldebug._main()
+        assert len(lines) == 1 and "s3cret" not in lines[0], lines
+        assert "POST /config/bmcsetup/x" in lines[0] and kept in lines[0], lines
+
+
 def test_parser_builds_without_a_daemon():
     args = ldebug.get_parser().parse_args(["--dump", "boot", "node001", "--stage", "menu,status"])
     assert args.area == "boot" and args.stage == "menu,status" and args.dump
