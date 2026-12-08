@@ -43,10 +43,13 @@ Foreign-arch *capability* lives in a dedicated package/tool, **`utils.qemu_stati
   carries no qemu binary and no binfmt code — just a thin adapter that translates
   `qemu_static.QemuError` into its `EmulationError`. There is **no `lchroot --setup-emulation`**.
 
-The interpreter is **per-host AND per-target** (no single binary does both directions); only
-the x86-built `qemu-aarch64-static` is bundled today. ARM controllers will need an
-aarch64-built `qemu-x86_64-static` added; carrying both host variants or arch-specific
-packages is a later packaging decision.
+The interpreter is **per-host AND per-target** (no single binary does both directions).
+
+**Packaging, decided 2026-12-08: one wheel per controller architecture.** The source keeps
+every set in `qemu-static/<arch>/`; the build copies the set matching the wheel's platform
+tag into `utils/qemu_static/`, so an installed package holds only interpreters its host can
+run and the registry needs no selection at run time. Each architecture's rpm is built from
+its own wheel.
 
 ## Consequences
 
