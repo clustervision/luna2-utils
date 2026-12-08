@@ -30,11 +30,14 @@ __status__      = "Production"
 
 
 import getpass
+import ipaddress
 import json
 import os
 import re
+import select
 import shlex
 import shutil
+import socket
 import sys
 import threading
 import textwrap
@@ -165,6 +168,12 @@ class LCluster():
         )
         self.session.mount('https://', HTTPAdapter(max_retries=self.retries))
         self.session.mount('http://', HTTPAdapter(max_retries=self.retries))
+        # Slurm and Prometheus are optional: retry briefly so a service that is
+        # still starting is found, but never for minutes.
+        self.probe_session = Session()
+        probe_retries = Retry(total=3, backoff_factor=0.1, status_forcelist=[502, 503, 504])
+        self.probe_session.mount('https://', HTTPAdapter(max_retries=probe_retries))
+        self.probe_session.mount('http://', HTTPAdapter(max_retries=probe_retries))
         self.daemon_validation()
 
 
@@ -384,6 +393,25 @@ class LCluster():
         slurm_state = self.call_slurm(nodes)
         widths = self._table_widths(nodes, node_hostname, node_status, alertx_state, slurm_state)
         sys.stdout.write(colored(f'Wait, Fetching IPMI Status of Nodes with {self.daemon} ...\n', 'yellow'))
+
+        redfish_port = {}
+        if any(node_config[node].get('redfishsetup') for node in nodes):
+            setups = (self.get_data(f'{self.daemon}/config/redfishsetup', True) or {}).get('config', {}).get('redfishsetup', {})
+            for node in nodes:
+                setup = setups.get(node_config[node].get('redfishsetup'))
+                if setup:
+                    redfish_port[node] = int(setup.get('port') or (80 if setup.get('scheme') == 'http' else 443))
+        bmc_address = {
+            node: interface['ipaddress']
+            for node in nodes
+            for interface in node_config[node].get('interfaces') or []
+            if interface.get('interface') == 'BMC' and interface.get('ipaddress')
+            and (not node_config[node].get('redfishsetup') or node in redfish_port)
+        }
+        silent = self._run_with_loader('Checking BMC reachability...', self._silent_bmcs, bmc_address, redfish_port)
+        if silent:
+            sys.stderr.write(colored(
+                f'WARNING :: {len(silent)} of {len(nodes)} BMCs did not answer and were not queried.\n', 'yellow'))
         self._stream_table_start(widths)
 
         row_number = 1
@@ -394,7 +422,10 @@ class LCluster():
         for chunk_index, chunk_nodes in enumerate(chunks, start=1):
             start_row = row_number
             end_row = row_number + len(chunk_nodes) - 1
-            ipmi_state = self._run_with_loader(f'Fetching Nodes Stats... {start_row}-{end_row}/{total_nodes}', self.get_ipmi_state, chunk_nodes, False)
+            pending = [node for node in chunk_nodes if node not in silent]
+            ipmi_state = {node: 'NO BMC ANSWER' for node in chunk_nodes if node in silent}
+            if pending:
+                ipmi_state.update(self._run_with_loader(f'Fetching Nodes Stats... {start_row}-{end_row}/{total_nodes}', self.get_ipmi_state, pending, False))
 
             rows = []
             for node in chunk_nodes:
@@ -419,6 +450,68 @@ class LCluster():
         return True
 
 
+    def _silent_bmcs(self, bmc_address, redfish_port=None):
+        """
+        Nodes whose BMC does not answer an RMCP presence ping (UDP 623, no login needed)
+        and, for a node with a Redfish setup, does not accept a connection on its Redfish port.
+        A node without an IPv4 BMC address, or whose address cannot be reached from
+        this host, is not listed here; the daemon decides for it.
+        """
+        ping = bytes([6, 0, 255, 6, 0, 0, 0x11, 0xbe, 0x80, 0, 0, 0])
+        waiting = {}
+        for node, address in bmc_address.items():
+            try:
+                if ipaddress.ip_address(address).version == 4:
+                    waiting.setdefault(address, []).append(node)
+            except ValueError:
+                pass
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            def collect(wait):
+                while waiting and select.select([sock], [], [], wait)[0]:
+                    waiting.pop(sock.recvfrom(512)[1][0], None)
+
+            for _ in range(2):
+                for count, address in enumerate(list(waiting), start=1):
+                    try:
+                        sock.sendto(ping, (address, 623))
+                    except OSError:
+                        waiting.pop(address)
+                        continue
+                    if count % 100 == 0:
+                        collect(0)
+                collect(1)
+        finally:
+            sock.close()
+
+        redfish_port = redfish_port or {}
+        targets = {(address, redfish_port[node]) for address, nodes in waiting.items() for node in nodes if node in redfish_port}
+        for address in self._redfish_answers(sorted(targets)):
+            waiting.pop(address, None)
+        return {node for nodes in waiting.values() for node in nodes}
+
+
+    def _redfish_answers(self, targets):
+        """
+        Addresses that accept a TCP connection on the given port, in batches that stay below the select limit.
+        """
+        answered = set()
+        for start in range(0, len(targets), 200):
+            probes = {}
+            for address, port in targets[start:start + 200]:
+                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                probe.setblocking(False)
+                probe.connect_ex((address, port))
+                probes[probe] = address
+            for probe in select.select([], list(probes), [], 1)[1]:
+                if probe.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                    answered.add(probes[probe])
+            for probe in probes:
+                probe.close()
+        return answered
+
+
     def get_prometheus_status(self):
         """
         Fetch Prometheus alerting rules. This is intentionally non-fatal:
@@ -427,7 +520,7 @@ class LCluster():
             return None
 
         try:
-            response = self.session.get(self.prometheus_status, stream=True, timeout=self.request_timeout, verify=self.security)
+            response = self.probe_session.get(self.prometheus_status, stream=True, timeout=self.request_timeout, verify=self.security)
             if response.status_code != 200:
                 sys.stderr.write(colored(f'WARNING :: AlertX/Prometheus returned HTTP {response.status_code} from {self.prometheus_status}.\n', 'yellow'))
                 return None
@@ -720,6 +813,10 @@ class LCluster():
 
         for port in ports:
             for host in hosts:
+                try:
+                    socket.create_connection((host, port), timeout=self.slurm_timeout).close()
+                except OSError:
+                    continue
                 for scheme in ['http', 'https']:
                     base = f'{scheme}://{host}:{port}'
                     backend = self._probe_slurm_http(base, f'{host}:{port}')
@@ -841,7 +938,7 @@ class LCluster():
     def _probe_slurm_http(self, base_url, label):
         for headers in self._slurm_header_candidates(try_token=True):
             for diag_url in self._slurm_resource_urls(base_url, 'diag'):
-                data = self._slurm_get_json(self.session, diag_url, headers)
+                data = self._slurm_get_json(self.probe_session, diag_url, headers)
                 if self._looks_like_slurm_diag_response(data):
                     return {
                         'type': 'api',
@@ -854,7 +951,7 @@ class LCluster():
 
         for headers in self._slurm_header_candidates(try_token=True):
             for nodes_url in self._slurm_resource_urls(base_url, 'nodes'):
-                data = self._slurm_get_json(self.session, nodes_url, headers)
+                data = self._slurm_get_json(self.probe_session, nodes_url, headers)
                 if self._looks_like_slurm_nodes_response(data):
                     return {
                         'type': 'api',
@@ -1054,7 +1151,7 @@ class LCluster():
         if backend.get('transport') == 'curl_unix':
             data = self._curl_unix_json(backend['socket_path'], backend['url'])
         else:
-            session = self.session
+            session = self.probe_session
             if backend.get('transport') == 'unix' and requests_unixsocket:
                 session = requests_unixsocket.Session()
             data = self._slurm_get_json(session, backend['url'], backend.get('headers', {}))
@@ -1086,6 +1183,11 @@ class LCluster():
         """
         response = {node: False for node in nodes}
         wanted = set(nodes)
+
+        return_code, stdout, stderr, _ = self.run_cmd('scontrol ping', timeout=10)
+        if return_code == 124 or (return_code != 0 and 'is UP' not in stdout + stderr):
+            sys.stderr.write(colored('WARNING :: No Slurm controller answered; Slurm state was not queried.\n', 'yellow'))
+            return response
 
         return_code, stdout, _, _ = self.run_cmd('scontrol show nodes --json', timeout=30)
         if return_code == 0 and stdout.strip().startswith('{'):
