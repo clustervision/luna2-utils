@@ -17,8 +17,15 @@
 
 """Tests for utils.qemu_static (foreign-arch qemu-user + binfmt registry)."""
 
+import fnmatch
 import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
 import types
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -139,12 +146,129 @@ def test_ensure_for_image_foreign_delegates(
     assert registry.ensure_for_image(tmp_path) == "aarch64"
 
 
+_SOURCE = Path(__file__).resolve().parent.parent
+_ARCH_DIRS = sorted(
+    path for path in (_SOURCE / "qemu-static").iterdir() if path.is_dir()
+)
+_BUNDLED = [
+    p for arch_dir in _ARCH_DIRS for p in sorted(arch_dir.glob("qemu-*-static"))
+]
+
+
+def _elf_arch(binary: bytes) -> str | None:
+    return registry._arch_from_elf(binary[: registry._ELF_HEADER_MIN])
+
+
 def test_supported_arches() -> None:
-    # riscv64 was added with its interpreter but this expectation was not updated,
-    # so the delivered suite failed on its own tree. Derived from the shipped
-    # interpreters rather than restated, so the next architecture cannot drift.
-    shipped = {
-        path.name.removeprefix("qemu-").removesuffix("-static")
-        for path in (Path(registry.__file__).parent).glob("qemu-*-static")
-    }
-    assert set(registry.supported_arches()) == shipped
+    # Derived from the shipped interpreters rather than restated, so a new architecture
+    # cannot drift. Every wheel architecture carries every target, its own included.
+    assert _ARCH_DIRS, "no qemu-static/<arch>/ directories found"
+    for arch_dir in _ARCH_DIRS:
+        shipped = {
+            path.name.removeprefix("qemu-").removesuffix("-static")
+            for path in _BUNDLED
+            if path.parent == arch_dir
+        }
+        assert shipped == set(registry.supported_arches()), arch_dir.name
+
+
+@pytest.mark.parametrize("path", _BUNDLED, ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_bundled_qemu_runs_on_its_directory_arch(path: Path) -> None:
+    # The directory names the controller the wheel is for; the file must execute there.
+    assert _elf_arch(path.read_bytes()) == path.parent.name
+    assert os.access(path, os.X_OK)
+
+
+_PT_DYNAMIC, _PT_INTERP, _PT_NOTE = 2, 3, 4
+_DT_NEEDED = 1
+_NT_GNU_ABI_TAG = 1
+_OLDEST_KERNEL = (4, 18, 0)  # the oldest supported controller release runs this kernel
+
+
+def _static_problems(path: Path) -> list[str]:
+    """Why ``path`` would not run on every supported release; empty when it would."""
+    data = path.read_bytes()
+    order = "<" if data[registry._EI_DATA] == registry._ELFDATA2LSB else ">"
+    (phoff,) = struct.unpack_from(order + "Q", data, 0x20)
+    phentsize, phnum = struct.unpack_from(order + "HH", data, 0x36)
+    problems: list[str] = []
+    for index in range(phnum):
+        p_type, _flags, offset, _vaddr, _paddr, filesz, _memsz, align = (
+            struct.unpack_from(order + "IIQQQQQQ", data, phoff + index * phentsize)
+        )
+        segment = data[offset : offset + filesz]
+        if p_type == _PT_INTERP:
+            problems.append("has a program interpreter (PT_INTERP)")
+        elif p_type == _PT_DYNAMIC:
+            for tag, _value in struct.iter_unpack(order + "qQ", segment):
+                if tag == _DT_NEEDED:
+                    problems.append("needs a shared library (DT_NEEDED)")
+        elif p_type == _PT_NOTE:
+            pad = max(align, 4) - 1
+            cursor = 0
+            while cursor + 12 <= len(segment):
+                namesz, descsz, n_type = struct.unpack_from(
+                    order + "III", segment, cursor
+                )
+                name_at = cursor + 12
+                desc_at = name_at + ((namesz + pad) & ~pad)
+                cursor = desc_at + ((descsz + pad) & ~pad)
+                if (
+                    n_type == _NT_GNU_ABI_TAG
+                    and segment[name_at : name_at + namesz] == b"GNU\0"
+                ):
+                    kernel = struct.unpack_from(order + "III", segment, desc_at + 4)
+                    if kernel > _OLDEST_KERNEL:
+                        problems.append(f"needs kernel {'.'.join(map(str, kernel))}")
+    return problems
+
+
+@pytest.mark.parametrize("path", _BUNDLED, ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_bundled_qemu_is_static_and_runs_on_oldest_kernel(path: Path) -> None:
+    # The same binary serves every supported release, so it may not depend on the
+    # host's loader or libraries, nor ask for a newer kernel than the oldest one.
+    assert _static_problems(path) == []
+
+
+def _build_wheel(source: Path, arch: str) -> zipfile.ZipFile:
+    subprocess.run(
+        [
+            sys.executable,
+            "setup.py",
+            "-q",
+            "bdist_wheel",
+            "--plat-name",
+            f"linux_{arch}",
+        ],
+        cwd=source,
+        env={**os.environ, "SOURCE_DATE_EPOCH": "1700000000"},
+        check=True,
+        capture_output=True,
+    )
+    (wheel,) = (source / "dist").glob(f"*-py3-none-linux_{arch}.whl")
+    return zipfile.ZipFile(wheel)
+
+
+def test_each_wheel_carries_only_its_own_interpreters(tmp_path: Path) -> None:
+    # Both wheels come out of one tree, one after the other, as the pipeline builds them:
+    # the second must not inherit the first one's interpreters from build/.
+    source = tmp_path / "source"
+    shutil.copytree(
+        _SOURCE,
+        source,
+        ignore=shutil.ignore_patterns(".*", "build", "dist", "*.egg-info", "tests"),
+    )
+    versions = set()
+    for arch in (path.name for path in _ARCH_DIRS):
+        with _build_wheel(source, arch) as wheel:
+            members = [
+                info
+                for info in wheel.infolist()
+                if fnmatch.fnmatch(info.filename, "utils/qemu_static/qemu-*-static")
+            ]
+            assert len(members) == len(registry.supported_arches()), arch
+            for info in members:
+                assert _elf_arch(wheel.read(info)) == arch, (arch, info.filename)
+                assert stat.S_IMODE(info.external_attr >> 16) == 0o755, info.filename
+            versions.add(Path(wheel.filename or "").name.split("-")[1])
+    assert len(versions) == 1

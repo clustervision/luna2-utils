@@ -24,8 +24,8 @@ include:
     inputs:
       RPM_REPO: "luna2"
       RPM_SUMMARY: "Luna 2 utilities"
-      # The wheel carries qemu interpreters that run on this architecture.
-      RPM_ARCH: "x86_64"
+      # One wheel per architecture, each carrying the qemu interpreters that run on it.
+      WHEEL_ARCH: "x86_64 aarch64"
       # The utilities the stack links into /usr/sbin by their file, which has to run as it is.
       RPM_EXECUTABLE: "utils/lexport.py utils/lmaster.py utils/lsosreport utils/trinity_diagnosis.py"
       # Modules that load without the installation's own luna.ini.
