@@ -31,8 +31,13 @@ __maintainer__  = 'Sumit Sharma'
 __email__       = 'sumit.sharma@clustervision.com'
 __status__      = 'Development'
 
+import os
+import platform
+import shutil
+from glob import glob
 from time import time
 from setuptools import setup, find_packages
+from setuptools.command.build_py import build_py
 
 PRE = "{Personal-Access-Token-Name}:{Personal-Access-Token}"
 
@@ -68,11 +73,31 @@ def new_version():
     """
     This Method will create a New version and update the Version file.
     """
-    time_now = int(time())
+    time_now = int(os.environ.get('SOURCE_DATE_EPOCH', time()))
     version = f'2.2.{time_now}'
     with open('utils/VERSION.txt', 'w', encoding='utf-8') as ver:
         ver.write(version)
     return version
+
+
+class BuildPyWithQemu(build_py):
+    """
+    This Class adds the qemu interpreters built for the wheel's architecture to the package.
+    """
+
+    def run(self):
+        super().run()
+        plat_name = self.get_finalized_command('bdist_wheel').plat_name
+        arch = plat_name.replace('-', '_').removeprefix('linux_')
+        interpreters = glob(f'qemu-static/{arch}/qemu-*-static')
+        if not interpreters:
+            raise SystemExit(f'no qemu interpreters for {arch}: qemu-static/{arch}/ has none')
+        target = os.path.join(self.build_lib, 'utils', 'qemu_static')
+        for interpreter in interpreters:
+            # Unconditional: build/ may still hold another architecture's file of the same name.
+            copied = os.path.join(target, os.path.basename(interpreter))
+            shutil.copyfile(interpreter, copied)
+            os.chmod(copied, 0o755)
 
 
 setup(
@@ -117,6 +142,8 @@ setup(
     data_files = [],
     zip_safe = False,
     include_package_data = True,
+    cmdclass = {'build_py': BuildPyWithQemu},
+    options = {'bdist_wheel': {'plat_name': f'linux_{platform.machine()}'}},
     classifiers = [
         'Development Status :: Beta',
         'Environment :: Luna 2 Command Line Utilities',
