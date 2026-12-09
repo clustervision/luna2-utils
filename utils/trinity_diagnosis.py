@@ -33,6 +33,7 @@ __status__      = "Development"
 
 import os
 import sys
+import glob
 import platform
 import subprocess
 from termcolor import colored
@@ -118,6 +119,22 @@ class Diagnosis():
             exit_code = process.wait()
         return output, exit_code
 
+
+    def service_in_use(self, *services):
+        """
+        This method will return the service this controller uses out of the alternatives:
+        the active one, else the installed one, else the first.
+        """
+        states = {}
+        for service in services:
+            output, _ = self.execute(f"systemctl show -p LoadState -p ActiveState {service}.service")
+            states[service] = output.splitlines()
+        for state in ('ActiveState=active', 'LoadState=loaded'):
+            for service in services:
+                if state in states[service]:
+                    return service
+        return services[0]
+
     def exit_diagnosis(self, message=None):
         """
         This method will exit from the script with the message
@@ -137,10 +154,14 @@ def _main():
     """
     This main method will initiate the script for pip installation.
     """
+    dhcp = Diagnosis().service_in_use("dhcpd", "kea-dhcp4")
+    instances = [f"dirsrv@{os.path.basename(path)[len('slapd-'):]}"
+                 for path in sorted(glob.glob('/etc/dirsrv/slapd-*')) if not path.endswith('.removed')]
+    ldap = Diagnosis().service_in_use("slapd", *instances)
     response = {
-        "Trinity Core": {"chronyd": None, "named": None, "dhcpd": None, "mariadb": None, "nfs-server": None, "nginx": None},
+        "Trinity Core": {"chronyd": None, "named": None, dhcp: None, "mariadb": None, "nfs-server": None, "nginx": None},
         "Luna": {"luna2-daemon": None, "aria2c": None},
-        "LDAP": {"slapd": None, "sssd": None},
+        "LDAP": {ldap: None, "sssd": None},
         "Slurm": {"slurmctld": None, },
         "Monitoring core": {"grafana-server": None, "prometheus-server": None},
         "Trinity OOD": {}
