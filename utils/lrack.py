@@ -143,6 +143,8 @@ class Rest():
             error_exit(f'request timeout while reaching {url}')
         if response.status_code == 200:
             return response.json()
+        if response.status_code != 404:
+            error_exit(self._result(response)[1])
         return None
 
     def post(self, route, payload):
@@ -216,6 +218,12 @@ def lookup_type(index, name):
     return index[name]['type']
 
 
+def _height(device):
+    """Device height in U; only a missing height defaults, 0 is a real 0U device."""
+    height = device.get('height')
+    return DEFAULT_HEIGHT if height in (None, '') else int(height)
+
+
 def occupied_slots(devices, ignore=None):
     """Build a {u_position: device_name} map from placed devices."""
     ignore = ignore or set()
@@ -227,7 +235,7 @@ def occupied_slots(devices, ignore=None):
         if not position:
             continue
         position = int(position)
-        height = int(device.get('height') or DEFAULT_HEIGHT)
+        height = _height(device)
         for unit in range(position, position + height):
             slots[unit] = device['name']
     return slots
@@ -235,9 +243,10 @@ def occupied_slots(devices, ignore=None):
 
 def find_free(slots, height, size, order):
     """Find the first free U run of `height`, following the rack numbering order."""
-    starts = range(1, size - height + 2)
+    span = max(height, 1)  # a 0U device still sits at a U inside the rack
+    starts = range(1, size - span + 2)
     if order == 'descending':
-        starts = range(size - height + 1, 0, -1)
+        starts = range(size - span + 1, 0, -1)
     for start in starts:
         if all((start + offset) not in slots for offset in range(height)):
             return start
@@ -252,7 +261,7 @@ def _occupies(rack):
         if not position:
             continue
         position = int(position)
-        height = int(device.get('height') or DEFAULT_HEIGHT)
+        height = _height(device)
         for unit in range(position, position + height):
             occupies[unit] = device
     return occupies
@@ -260,7 +269,7 @@ def _occupies(rack):
 
 def _used(rack):
     """Total U consumed by the devices placed in a rack."""
-    return sum(int(d.get('height') or DEFAULT_HEIGHT) for d in rack.get('devices', []))
+    return sum(_height(d) for d in rack.get('devices', []))
 
 
 def _term_width():
@@ -282,7 +291,7 @@ def render_rack(name, rack):
               f"room {rack.get('room') or '-'}  ·  {size}U  ·  {order}")
     lines = ['', _color(header, 'cyan', ['bold']),
              '     ┌' + '─' * width + '┐']
-    units = range(size, 0, -1) if order != 'descending' else range(1, size + 1)
+    units = range(1, size + 1) if order != 'descending' else range(size, 0, -1)
     for unit in units:
         device = occupies.get(unit)
         tag = ''
@@ -290,7 +299,7 @@ def render_rack(name, rack):
             body = '░' * width
         else:
             if int(device.get('position')) == unit:
-                height = int(device.get('height') or DEFAULT_HEIGHT)
+                height = _height(device)
                 fields = (device['name'][:name_w].ljust(name_w) +
                           device['type'][:type_w].ljust(type_w) +
                           (device.get('vendor') or '-')[:vendor_w].ljust(vendor_w) +
@@ -336,14 +345,14 @@ def render_panel(name, rack):
     title = f'{name}  {_used(rack)}/{size}U'
     lines = [_color(title[:panel_w].ljust(panel_w), 'cyan', ['bold']),
              '  ┌' + '─' * width + '┐']
-    units = range(size, 0, -1) if order != 'descending' else range(1, size + 1)
+    units = range(1, size + 1) if order != 'descending' else range(size, 0, -1)
     for unit in units:
         device = occupies.get(unit)
         if device is None:
             body = '░' * width
         else:
             if int(device.get('position')) == unit:
-                height = int(device.get('height') or DEFAULT_HEIGHT)
+                height = _height(device)
                 fields = (device['name'][:name_w].ljust(name_w) +
                           device['type'][:type_w].ljust(type_w) +
                           f'{height}U'.ljust(size_w))
@@ -450,7 +459,7 @@ def cmd_list(args, rest):
     table.align = 'l'
     for name, rack in racks.items():
         size = int(rack.get('size') or DEFAULT_SIZE)
-        used = sum(int(d.get('height') or DEFAULT_HEIGHT) for d in rack.get('devices', []))
+        used = sum(_height(d) for d in rack.get('devices', []))
         table.add_row([name, rack.get('site') or '-', rack.get('room') or '-',
                        size, used, size - used, len(rack.get('devices', []))])
     print(table)
@@ -488,6 +497,8 @@ def cmd_show(args, rest):
         print(json.dumps({'config': {'rack': racks}}, indent=4))
         return
     if not racks:
+        if explicit:
+            sys.exit(1)
         info('no racks defined')
         return
     mode = _resolve_show_mode(args, len(racks), explicit)
@@ -564,7 +575,7 @@ def cmd_place(args, rest):
     cursor = args.position
     for name in names:
         device_type = lookup_type(index, name)
-        height = args.height if args.height is not None else int(index[name].get('height') or DEFAULT_HEIGHT)
+        height = args.height if args.height is not None else _height(index[name])
         if args.position is not None:
             start = cursor
         else:
@@ -648,7 +659,7 @@ def cmd_inventory(args, rest):
     table.align = 'l'
     for device in devices:
         table.add_row([device['name'], device['type'], device.get('vendor') or '-',
-                       device.get('height') or DEFAULT_HEIGHT,
+                       _height(device),
                        device.get('orientation') or 'front'])
     print(table)
 
@@ -698,7 +709,7 @@ def _validate_layout(name, rack, force):
         if not position:
             continue
         position = int(position)
-        height = int(device.get('height') or DEFAULT_HEIGHT)
+        height = _height(device)
         if position < 1 or position + height - 1 > size:
             error_exit(f'{name}: {device.get("name")} ({height}U at U{position}) does not '
                        f'fit rack (size {size}U); import declined')
