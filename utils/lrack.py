@@ -243,9 +243,10 @@ def occupied_slots(devices, ignore=None):
 
 def find_free(slots, height, size, order):
     """Find the first free U run of `height`, following the rack numbering order."""
-    starts = range(1, size - height + 2)
+    span = max(height, 1)  # a 0U device still sits at a U inside the rack
+    starts = range(1, size - span + 2)
     if order == 'descending':
-        starts = range(size - height + 1, 0, -1)
+        starts = range(size - span + 1, 0, -1)
     for start in starts:
         if all((start + offset) not in slots for offset in range(height)):
             return start
