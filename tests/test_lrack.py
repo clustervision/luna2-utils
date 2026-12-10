@@ -97,6 +97,16 @@ def test_place_keeps_a_zero_height_device_at_zero() -> None:
     assert [(d['name'], d['height']) for d in placed] == [('pdu01', 0), ('node001', 1)]
 
 
+def test_auto_placed_zero_height_device_stays_inside_a_descending_rack() -> None:
+    """Auto-placement starts at the top U of a descending rack, also for a 0U device."""
+    inventory = [{'name': 'pdu01', 'type': 'otherdevices', 'height': 0}]
+    rest = FakeRest({'rack01': {'size': 42, 'order': 'descending', 'devices': []}}, inventory)
+    assert _run(['place', 'pdu01', '-r', 'rack01'], rest) == 0
+    placed = rest.posted[-1][1]['config']['rack']['rack01']['devices']
+    assert [(d['name'], d['height']) for d in placed] == [('pdu01', 0)]
+    assert 1 <= placed[0]['position'] <= 42
+
+
 def test_zero_height_device_takes_no_units() -> None:
     rack = {'size': 42, 'devices': [
         {'name': 'pdu01', 'type': 'otherdevices', 'position': 10, 'height': 0},
